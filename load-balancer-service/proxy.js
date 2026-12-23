@@ -4,7 +4,15 @@ const cors = require('cors');
 const axios = require('axios');
 
 const app = express();
-app.use(cors());
+// Ganti app.use(cors()); dengan ini:
+app.use(cors({
+  origin: ['https://ai-crop-yield-detection.vercel.app', 'http://localhost:5173'],
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: true
+}));
+app.options('*', cors());
+
 app.use(express.json());
 
 const PORT = process.env.PROXY_PORT || 8080;
@@ -134,6 +142,10 @@ app.use('/api', async (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`🚀 Failover Proxy (Non-Docker) berjalan di http://localhost:${PORT}`);
-});
+if (process.env.NODE_ENV !== 'production') {
+  app.listen(PORT, () => {
+    console.log(`🚀 Failover Proxy (Non-Docker) berjalan di http://localhost:${PORT}`);
+  });
+}
+
+module.exports = app;
