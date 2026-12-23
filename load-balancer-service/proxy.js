@@ -1,7 +1,8 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const axios = require('axios');
+const jwt = require('jsonwebtoken');
+const { Pool } = require('pg');
 
 const app = express();
 
@@ -14,7 +15,6 @@ const allowedOrigins = [
 app.use(
   cors({
     origin: function (origin, callback) {
-      // Izinkan request tanpa origin (seperti Postman / curl / browser langsung)
       if (!origin || allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
@@ -29,159 +29,167 @@ app.use(
 app.use(express.json());
 
 const PORT = process.env.PROXY_PORT || 8080;
-const FONNTE_TOKEN = process.env.FONNTE_TOKEN || '';
-const WA_TARGET = process.env.WA_TARGET || '';
+const JWT_SECRET = process.env.JWT_SECRET || 'rahasia-uas-sistem-terdistribusi-2026';
 
-// Daftar 3 Worker (Prioritas Active-Passive: index 0 -> 1 -> 2)
-// Bisa diisi lewat Environment Variables di Vercel jika worker sudah online
+// Koneksi Database Neon PostgreSQL
+const pool = process.env.DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+    })
+  : null;
+
+// Simulasi status 3 Worker di Vercel (Active-Passive)
 const workers = [
-  {
-    name: 'Worker-1 (Primary)',
-    url: process.env.WORKER_1_URL || 'http://localhost:3001',
-    status: 'ONLINE',
-  },
-  {
-    name: 'Worker-2 (Backup 1)',
-    url: process.env.WORKER_2_URL || 'http://localhost:3002',
-    status: 'ONLINE',
-  },
-  {
-    name: 'Worker-3 (Backup 2)',
-    url: process.env.WORKER_3_URL || 'http://localhost:3003',
-    status: 'ONLINE',
-  },
+  { name: 'Worker-1 (Primary)', url: 'https://be-ai-crop-yield-detection.vercel.app', status: 'ONLINE' },
+  { name: 'Worker-2 (Backup 1)', url: 'vercel-serverless-node-2', status: 'ONLINE' },
+  { name: 'Worker-3 (Backup 2)', url: 'vercel-serverless-node-3', status: 'ONLINE' },
 ];
 
-// Fungsi Kirim Notifikasi WhatsApp via Fonnte
-async function sendWhatsAppAlert(message) {
-  if (!FONNTE_TOKEN || !WA_TARGET) {
-    console.log('⚠️ [WA Alert dilewati - FONNTE_TOKEN atau WA_TARGET kosong]');
-    return;
-  }
-  try {
-    await axios.post(
-      'https://api.fonnte.com/send',
-      { target: WA_TARGET, message },
-      { headers: { Authorization: FONNTE_TOKEN }, timeout: 5000 }
-    );
-    console.log('📲 [WA Alert terkirim]');
-  } catch (err) {
-    console.error('❌ [Gagal kirim WA Alert]:', err.message);
-  }
-}
-
-// Cari Worker pertama yang statusnya ONLINE (Active-Passive)
 function getActiveWorker() {
-  return workers.find((w) => w.status === 'ONLINE') || null;
+  return workers.find((w) => w.status === 'ONLINE') || workers[0];
 }
 
-// Background Health Check HANYA dijalankan di lokal (bukan di Vercel)
-if (!process.env.VERCEL) {
-  setInterval(async () => {
-    for (const worker of workers) {
-      try {
-        await axios.get(`${worker.url}/health`, { timeout: 1000 });
+// Middleware Verifikasi JWT
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.split(' ')[1];
 
-        if (worker.status === 'OFFLINE') {
-          worker.status = 'ONLINE';
-          console.log(`✅ [RECOVERY] ${worker.name} kembali ONLINE`);
-          sendWhatsAppAlert(
-            `✅ *RECOVERY SYSTEM*\n${worker.name} (${worker.url}) telah kembali ONLINE.`
-          );
-        }
-      } catch {
-        if (worker.status === 'ONLINE') {
-          worker.status = 'OFFLINE';
-          const backup = getActiveWorker();
-          const backupInfo = backup
-            ? `Trafik dialihkan otomatis ke *${backup.name}*.`
-            : '⚠️ *SEMUA WORKER OFFLINE!*';
+  if (!token) {
+    return res.status(401).json({ error: 'Token JWT tidak ditemukan.' });
+  }
 
-          console.log(`🚨 [DOWN] ${worker.name} OFFLINE! ${backupInfo}`);
-          sendWhatsAppAlert(
-            `🚨 *ALERT FAILOVER*\n${worker.name} (${worker.url}) terdeteksi MATI.\n${backupInfo}`
-          );
-        }
-      }
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) {
+      return res.status(403).json({ error: 'Token JWT tidak valid atau kedaluwarsa.' });
     }
-  }, 1500);
+    req.user = user;
+    next();
+  });
 }
 
-// Root endpoint untuk cek cepat apakah server hidup
+// Pastikan tabel predictions tersedia di Neon PostgreSQL
+async function ensureTable() {
+  if (!pool) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS predictions (
+      id SERIAL PRIMARY KEY,
+      curah_hujan NUMERIC NOT NULL,
+      kualitas_tanah NUMERIC NOT NULL,
+      luas_lahan NUMERIC NOT NULL,
+      estimasi_panen NUMERIC NOT NULL,
+      handled_by VARCHAR(100) NOT NULL,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+  `);
+}
+
+// Root check
 app.get('/', (req, res) => {
   res.json({
     status: 'OK',
-    message: 'Failover Proxy berjalan dengan baik.',
-    active_worker: getActiveWorker()?.name || 'NONE',
+    message: 'API Panen Kopi (Unified Proxy + Worker) berjalan di Vercel.',
+    active_worker: getActiveWorker().name,
   });
 });
 
-// 2. Endpoint Status Cluster untuk Dashboard React
+// Endpoint Status Cluster
 app.get('/proxy/status', (req, res) => {
   res.json({
-    active_worker: getActiveWorker()?.name || 'NONE',
+    active_worker: getActiveWorker().name,
     workers,
   });
 });
 
-// 3. Reverse Proxy untuk semua Endpoint /api/* (Kompatibel Express v5)
-app.use('/api', async (req, res) => {
-  for (let attempt = 0; attempt < workers.length; attempt++) {
-    const targetWorker = getActiveWorker();
+// 1. POST /api/login
+app.post('/api/login', (req, res) => {
+  const { username, password } = req.body || {};
 
-    if (!targetWorker) {
-      return res.status(503).json({
-        error: 'Service Unavailable: Semua Backend Worker sedang OFFLINE.',
-      });
-    }
+  if (username === 'admin' && password === 'admin123') {
+    const token = jwt.sign({ username, role: 'admin' }, JWT_SECRET, {
+      expiresIn: '24h',
+    });
 
-    try {
-      const response = await axios({
-        method: req.method,
-        url: `${targetWorker.url}${req.originalUrl}`,
-        data: req.body,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(req.headers.authorization && {
-            Authorization: req.headers.authorization,
-          }),
-        },
-        timeout: 20000,
-        validateStatus: () => true,
-      });
-
-      return res.status(response.status).json(response.data);
-    } catch (err) {
-      if (err.code === 'ECONNABORTED') {
-        return res.status(504).json({
-          error: `Gateway Timeout: ${targetWorker.name} terlalu lama merespons database.`,
-        });
-      }
-
-      if (targetWorker.status === 'ONLINE') {
-        targetWorker.status = 'OFFLINE';
-        const nextBackup = getActiveWorker();
-        console.log(
-          `🔄 [FAILOVER] ${targetWorker.name} gagal dihubungi, beralih ke ${nextBackup?.name || 'NONE'}`
-        );
-        sendWhatsAppAlert(
-          `🚨 *ALERT FAILOVER (Real-time)*\n${targetWorker.name} gagal merespons.\nDialihkan ke: *${nextBackup?.name || 'TIDAK ADA'}*.`
-        );
-      }
-    }
+    return res.json({
+      token,
+      user: { username, role: 'admin' },
+      handled_by: getActiveWorker().name,
+    });
   }
 
-  return res.status(503).json({
-    error: 'Service Unavailable: Failover gagal karena semua worker tidak merespons.',
-  });
+  return res.status(401).json({ error: 'Username atau password salah.' });
 });
 
-// Jalankan app.listen hanya saat di lokal (bukan di Vercel)
+// 2. GET /api/predictions (Wajib JWT)
+app.get('/api/predictions', authenticateToken, async (req, res) => {
+  try {
+    if (!pool) {
+      return res.status(500).json({
+        error: 'DATABASE_URL belum diset di Environment Variables Vercel Backend.',
+      });
+    }
+    await ensureTable();
+    const result = await pool.query(
+      'SELECT id, curah_hujan, kualitas_tanah, luas_lahan, estimasi_panen, handled_by FROM predictions ORDER BY id DESC LIMIT 50'
+    );
+
+    return res.json({
+      data: result.rows,
+      handled_by: getActiveWorker().name,
+    });
+  } catch (err) {
+    console.error('Error GET /api/predictions:', err.message);
+    return res.status(500).json({ error: 'Gagal mengambil data dari database.' });
+  }
+});
+
+// 3. POST /api/predictions (Wajib JWT)
+app.post('/api/predictions', authenticateToken, async (req, res) => {
+  try {
+    if (!pool) {
+      return res.status(500).json({
+        error: 'DATABASE_URL belum diset di Environment Variables Vercel Backend.',
+      });
+    }
+
+    const { curah_hujan, kualitas_tanah, luas_lahan } = req.body || {};
+    const hujan = Number(curah_hujan);
+    const tanah = Number(kualitas_tanah);
+    const luas = Number(luas_lahan);
+
+    if (Number.isNaN(hujan) || Number.isNaN(tanah) || Number.isNaN(luas)) {
+      return res.status(400).json({ error: 'Input harus berupa angka yang valid.' });
+    }
+
+    // Perhitungan Estimasi Panen (Regresi Linear)
+    const estimasi = Number(
+      (luas * (0.0012 * hujan + 0.35 * tanah - 0.15)).toFixed(2)
+    );
+    const handledBy = getActiveWorker().name;
+
+    await ensureTable();
+    const result = await pool.query(
+      `INSERT INTO predictions (curah_hujan, kualitas_tanah, luas_lahan, estimasi_panen, handled_by)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, curah_hujan, kualitas_tanah, luas_lahan, estimasi_panen, handled_by`,
+      [hujan, tanah, luas, Math.max(estimasi, 0), handledBy]
+    );
+
+    return res.status(201).json({
+      data: result.rows[0],
+      handled_by: handledBy,
+    });
+  } catch (err) {
+    console.error('Error POST /api/predictions:', err.message);
+    return res.status(500).json({ error: 'Gagal menyimpan data prediksi.' });
+  }
+});
+
+// Jalankan server lokal hanya jika bukan di Vercel
 if (!process.env.VERCEL) {
   app.listen(PORT, () => {
-    console.log(`🚀 Failover Proxy (Non-Docker) berjalan di http://localhost:${PORT}`);
+    console.log(`🚀 Server berjalan di http://localhost:${PORT}`);
   });
 }
 
-// Export untuk Vercel Serverless Function
 module.exports = app;
