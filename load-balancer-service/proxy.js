@@ -4,14 +4,27 @@ const cors = require('cors');
 const axios = require('axios');
 
 const app = express();
-// Ganti app.use(cors()); dengan ini:
-app.use(cors({
-  origin: ['https://ai-crop-yield-detection.vercel.app', 'http://localhost:5173'],
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-  credentials: true
-}));
-app.options('*', cors());
+
+// 1. Konfigurasi CORS (Aman untuk Express v5 & Vercel)
+const allowedOrigins = [
+  'https://ai-crop-yield-detection.vercel.app',
+  'http://localhost:5173',
+];
+
+app.use(
+  cors({
+    origin: function (origin, callback) {
+      // Izinkan request tanpa origin (seperti Postman / curl / browser langsung)
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error('Not allowed by CORS'));
+    },
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    credentials: true,
+  })
+);
 
 app.use(express.json());
 
@@ -19,11 +32,24 @@ const PORT = process.env.PROXY_PORT || 8080;
 const FONNTE_TOKEN = process.env.FONNTE_TOKEN || '';
 const WA_TARGET = process.env.WA_TARGET || '';
 
-// Daftar 3 Worker Lokal (Prioritas Active-Passive: index 0 -> 1 -> 2)
+// Daftar 3 Worker (Prioritas Active-Passive: index 0 -> 1 -> 2)
+// Bisa diisi lewat Environment Variables di Vercel jika worker sudah online
 const workers = [
-  { name: 'Worker-1 (Primary)', url: 'http://localhost:3001', status: 'ONLINE' },
-  { name: 'Worker-2 (Backup 1)', url: 'http://localhost:3002', status: 'ONLINE' },
-  { name: 'Worker-3 (Backup 2)', url: 'http://localhost:3003', status: 'ONLINE' },
+  {
+    name: 'Worker-1 (Primary)',
+    url: process.env.WORKER_1_URL || 'http://localhost:3001',
+    status: 'ONLINE',
+  },
+  {
+    name: 'Worker-2 (Backup 1)',
+    url: process.env.WORKER_2_URL || 'http://localhost:3002',
+    status: 'ONLINE',
+  },
+  {
+    name: 'Worker-3 (Backup 2)',
+    url: process.env.WORKER_3_URL || 'http://localhost:3003',
+    status: 'ONLINE',
+  },
 ];
 
 // Fungsi Kirim Notifikasi WhatsApp via Fonnte
@@ -49,37 +75,46 @@ function getActiveWorker() {
   return workers.find((w) => w.status === 'ONLINE') || null;
 }
 
-// 1. Background Health Check (Setiap 1,5 Detik)
-setInterval(async () => {
-  for (const worker of workers) {
-    try {
-      await axios.get(`${worker.url}/health`, { timeout: 1000 });
+// Background Health Check HANYA dijalankan di lokal (bukan di Vercel)
+if (!process.env.VERCEL) {
+  setInterval(async () => {
+    for (const worker of workers) {
+      try {
+        await axios.get(`${worker.url}/health`, { timeout: 1000 });
 
-      // Jika sebelumnya OFFLINE dan sekarang merespons -> RECOVERY
-      if (worker.status === 'OFFLINE') {
-        worker.status = 'ONLINE';
-        console.log(`✅ [RECOVERY] ${worker.name} kembali ONLINE`);
-        sendWhatsAppAlert(
-          `✅ *RECOVERY SYSTEM*\n${worker.name} (${worker.url}) telah kembali ONLINE.`
-        );
-      }
-    } catch {
-      // Jika sebelumnya ONLINE dan sekarang gagal -> DOWN
-      if (worker.status === 'ONLINE') {
-        worker.status = 'OFFLINE';
-        const backup = getActiveWorker();
-        const backupInfo = backup
-          ? `Trafik dialihkan otomatis ke *${backup.name}*.`
-          : '⚠️ *SEMUA WORKER OFFLINE!*';
+        if (worker.status === 'OFFLINE') {
+          worker.status = 'ONLINE';
+          console.log(`✅ [RECOVERY] ${worker.name} kembali ONLINE`);
+          sendWhatsAppAlert(
+            `✅ *RECOVERY SYSTEM*\n${worker.name} (${worker.url}) telah kembali ONLINE.`
+          );
+        }
+      } catch {
+        if (worker.status === 'ONLINE') {
+          worker.status = 'OFFLINE';
+          const backup = getActiveWorker();
+          const backupInfo = backup
+            ? `Trafik dialihkan otomatis ke *${backup.name}*.`
+            : '⚠️ *SEMUA WORKER OFFLINE!*';
 
-        console.log(`🚨 [DOWN] ${worker.name} OFFLINE! ${backupInfo}`);
-        sendWhatsAppAlert(
-          `🚨 *ALERT FAILOVER*\n${worker.name} (${worker.url}) terdeteksi MATI.\n${backupInfo}`
-        );
+          console.log(`🚨 [DOWN] ${worker.name} OFFLINE! ${backupInfo}`);
+          sendWhatsAppAlert(
+            `🚨 *ALERT FAILOVER*\n${worker.name} (${worker.url}) terdeteksi MATI.\n${backupInfo}`
+          );
+        }
       }
     }
-  }
-}, 1500);
+  }, 1500);
+}
+
+// Root endpoint untuk cek cepat apakah server hidup
+app.get('/', (req, res) => {
+  res.json({
+    status: 'OK',
+    message: 'Failover Proxy berjalan dengan baik.',
+    active_worker: getActiveWorker()?.name || 'NONE',
+  });
+});
 
 // 2. Endpoint Status Cluster untuk Dashboard React
 app.get('/proxy/status', (req, res) => {
@@ -91,7 +126,6 @@ app.get('/proxy/status', (req, res) => {
 
 // 3. Reverse Proxy untuk semua Endpoint /api/* (Kompatibel Express v5)
 app.use('/api', async (req, res) => {
-  // Coba terus selama masih ada worker yang ONLINE
   for (let attempt = 0; attempt < workers.length; attempt++) {
     const targetWorker = getActiveWorker();
 
@@ -112,24 +146,24 @@ app.use('/api', async (req, res) => {
             Authorization: req.headers.authorization,
           }),
         },
-        timeout: 20000, // 20 detik untuk memberi waktu query Neon DB
-        validateStatus: () => true, // Teruskan status 401/403/400/500 dari worker apa adanya
+        timeout: 20000,
+        validateStatus: () => true,
       });
 
       return res.status(response.status).json(response.data);
     } catch (err) {
-      // Jika timeout DB (bukan mati), langsung kembalikan 504 tanpa mematikan status worker
       if (err.code === 'ECONNABORTED') {
         return res.status(504).json({
           error: `Gateway Timeout: ${targetWorker.name} terlalu lama merespons database.`,
         });
       }
 
-      // Jika koneksi benar-benar putus (ECONNREFUSED / ECONNRESET), tandai OFFLINE & retry ke backup
       if (targetWorker.status === 'ONLINE') {
         targetWorker.status = 'OFFLINE';
         const nextBackup = getActiveWorker();
-        console.log(`🔄 [FAILOVER] ${targetWorker.name} gagal dihubungi, beralih ke ${nextBackup?.name || 'NONE'}`);
+        console.log(
+          `🔄 [FAILOVER] ${targetWorker.name} gagal dihubungi, beralih ke ${nextBackup?.name || 'NONE'}`
+        );
         sendWhatsAppAlert(
           `🚨 *ALERT FAILOVER (Real-time)*\n${targetWorker.name} gagal merespons.\nDialihkan ke: *${nextBackup?.name || 'TIDAK ADA'}*.`
         );
@@ -142,10 +176,12 @@ app.use('/api', async (req, res) => {
   });
 });
 
-if (process.env.NODE_ENV !== 'production') {
+// Jalankan app.listen hanya saat di lokal (bukan di Vercel)
+if (!process.env.VERCEL) {
   app.listen(PORT, () => {
     console.log(`🚀 Failover Proxy (Non-Docker) berjalan di http://localhost:${PORT}`);
   });
 }
 
+// Export untuk Vercel Serverless Function
 module.exports = app;
