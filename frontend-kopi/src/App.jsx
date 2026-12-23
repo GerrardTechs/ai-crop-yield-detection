@@ -9,7 +9,7 @@ import {
   Tooltip,
 } from 'recharts';
 
-const API_BASE = 'https://be-ai-crop-yield-detection.vercel.app/';
+const API_BASE = 'https://be-ai-crop-yield-detection.vercel.app';
 
 // Helper AI Sistem Rekomendasi & Aspek Keberlanjutan
 function getEcoRecommendation(item) {
