@@ -1,0 +1,62 @@
+services:
+  worker-1:
+    build: ./load-balancer-service
+    container_name: worker-1
+    command: ["node", "worker.js"]
+    env_file:
+      - ./load-balancer-service/.env
+    environment:
+      - PORT=3001
+      - WORKER_NAME=Worker-1
+    ports:
+      - "3001:3001"
+
+  worker-2:
+    build: ./load-balancer-service
+    container_name: worker-2
+    command: ["node", "worker.js"]
+    env_file:
+      - ./load-balancer-service/.env
+    environment:
+      - PORT=3002
+      - WORKER_NAME=Worker-2
+    ports:
+      - "3002:3002"
+
+  worker-3:
+    build: ./load-balancer-service
+    container_name: worker-3
+    command: ["node", "worker.js"]
+    env_file:
+      - ./load-balancer-service/.env
+    environment:
+      - PORT=3003
+      - WORKER_NAME=Worker-3
+    ports:
+      - "3003:3003"
+
+  proxy:
+    build: ./load-balancer-service
+    container_name: failover-proxy
+    command: ["node", "proxy.js"]
+    env_file:
+      - ./load-balancer-service/.env
+    environment:
+      - PROXY_PORT=8080
+      - WORKER_1_URL=http://worker-1:3001
+      - WORKER_2_URL=http://worker-2:3002
+      - WORKER_3_URL=http://worker-3:3003
+    ports:
+      - "8080:8080"
+    depends_on:
+      - worker-1
+      - worker-2
+      - worker-3
+
+  frontend:
+    build: ./frontend-kopi
+    container_name: frontend-kopi
+    ports:
+      - "5173:80"
+    depends_on:
+      - proxy
